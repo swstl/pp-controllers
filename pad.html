@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Pico Pad</title>
+<style>
+  * { box-sizing: border-box; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: #15171c; color: #eee; font: 600 18px system-ui, sans-serif; }
+  body { position: fixed; inset: 0; }
+  #pad { height: 100dvh; display: grid; gap: 10px; padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+         grid-template: "up up status x b start" 1fr "left right . a a a" 2.4fr "down down . a a a" 1fr / 1.2fr 1.2fr .5fr .8fr .8fr .8fr; }
+  button { border: 0; border-radius: 16px; background: #2b2f38; color: inherit; font: inherit; font-size: 28px; touch-action: none; padding: 0; }
+  button.on { background: #f2a33a; color: #15171c; }
+  #a { background: #3f7df0; font-size: 44px; } #a.on { background: #f2a33a; }
+  #start { font-size: 16px; }
+  #status { grid-area: status; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 15px; }
+  #rotate { display: none; }
+  #go { position: fixed; inset: 0; z-index: 1; width: 100%; height: 100%; border-radius: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 16px; background: #15171c; font-size: 32px; }
+  #go[hidden] { display: none; }
+  #hint { max-width: 520px; font-size: 16px; font-weight: 400; line-height: 1.4; }
+  #hint[hidden] { display: none; }
+  @media (orientation: portrait) {
+    #pad { display: none; }
+    #rotate { display: flex; height: 100dvh; align-items: center; justify-content: center; padding: 16px; text-align: center; }
+  }
+</style>
+</head>
+<body>
+<button id="go">Tap to start<span id="hint" hidden>This browser won't let the page hide its address bar. On iPhone Safari, tap aA in the address bar, then Hide Toolbar. If a QR scanner app opened this page, open it in Safari or Chrome instead.</span></button>
+<div id="rotate">Rotate your phone sideways</div>
+<div id="pad">
+  <button data-b="up" style="grid-area:up" aria-label="Up">▲</button>
+  <button data-b="left" style="grid-area:left" aria-label="Left">◀</button>
+  <button data-b="right" style="grid-area:right" aria-label="Right">▶</button>
+  <button data-b="down" style="grid-area:down" aria-label="Down">▼</button>
+  <div id="status" role="status">Connecting…</div>
+  <button data-b="x" style="grid-area:x" aria-label="X">X</button>
+  <button data-b="b" style="grid-area:b" aria-label="B">B</button>
+  <button data-b="start" id="start" style="grid-area:start" aria-label="Start">Start</button>
+  <button data-b="a" id="a" style="grid-area:a" aria-label="A, jump">A</button>
+</div>
+<script>
+const room = location.hash.slice(1);
+const status = document.getElementById("status");
+const buttons = [...document.querySelectorAll("[data-b]")];
+const newId = () => [...crypto.getRandomValues(new Uint8Array(8))].map(x => x.toString(16).padStart(2, "0")).join("");
+let id;
+try { id = localStorage.getItem("pad-id") || newId(); localStorage.setItem("pad-id", id); } catch { id = newId(); }
+
+let ws, held = new Set(), player = 0, lastAck = 0;
+const send = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ id, b: [...held] })); };
+
+function draw() {
+  if (!room) status.textContent = "Bad link: scan the QR code again";
+  else if (ws?.readyState !== 1) status.textContent = "Reconnecting…";
+  else if (!player || Date.now() - lastAck > 12000) status.textContent = "Waiting for PC…";
+  else status.textContent = "Player " + player;
+}
+
+function connect() {
+  if (!room) return draw();
+  ws = new WebSocket("wss://broadcast.dogfetus.no/?app_id=" + encodeURIComponent(room));
+  ws.onopen = () => { send(); draw(); };
+  ws.onclose = () => { draw(); setTimeout(connect, 300); };
+  ws.onmessage = async ev => {
+    // The relay forwards text frames as binary.
+    const text = typeof ev.data === "string" ? ev.data : await ev.data.text();
+    try {
+      const msg = JSON.parse(text);
+      if (msg.to === id && Number.isInteger(msg.n)) { player = msg.n; lastAck = Date.now(); draw(); }
+    } catch {}
+  };
+}
+
+// Fullscreen needs a real tap on a real button; iPhones and in-app browsers don't support it at all.
+const go = document.getElementById("go");
+const root = document.documentElement;
+const enterFullscreen = root.requestFullscreen || root.webkitRequestFullscreen;
+let canFullscreen = !!enterFullscreen && document.fullscreenEnabled !== false;
+const showHint = () => { document.getElementById("hint").hidden = false; go.hidden = false; };
+if (!canFullscreen) showHint();
+go.addEventListener("click", async () => {
+  go.hidden = true;
+  if (!canFullscreen) return;
+  try {
+    await enterFullscreen.call(root, { navigationUI: "hide" });
+    screen.orientation?.lock?.("landscape").catch(() => {});
+  } catch {
+    canFullscreen = false;
+    showHint();
+  }
+});
+// Leaving fullscreen brings the start screen back, since only a tap can re-enter it.
+for (const type of ["fullscreenchange", "webkitfullscreenchange"])
+  document.addEventListener(type, () => {
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) go.hidden = false;
+  });
+
+// A touch in the gap between buttons counts as the nearest one, so sliding never drops the press.
+const GAP_REACH = 24;
+function buttonAt(x, y) {
+  const hit = document.elementFromPoint(x, y)?.dataset?.b;
+  if (hit) return hit;
+  let best = null, bestDist = GAP_REACH;
+  for (const el of buttons) {
+    const r = el.getBoundingClientRect();
+    if (!r.width) continue;
+    const dist = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+    if (dist < bestDist) { best = el.dataset.b; bestDist = dist; }
+  }
+  return best;
+}
+
+let touched = new Set(), pressCount = 0;
+const pressOrder = {};
+
+// Recompute from all touches, so sliding a thumb between buttons works.
+function onTouch(ev) {
+  if (!go.hidden) return; // Let the start screen receive its tap.
+  ev.preventDefault();
+  const now = new Set();
+  for (const t of ev.touches) {
+    const b = buttonAt(t.clientX, t.clientY);
+    if (b) now.add(b);
+  }
+  for (const b of now) if (!touched.has(b)) pressOrder[b] = ++pressCount;
+  touched = new Set(now);
+  // Left+right would cancel out when rocking a thumb, so the newest press wins.
+  for (const [x, y] of [["left", "right"], ["up", "down"]])
+    if (now.has(x) && now.has(y)) now.delete(pressOrder[x] < pressOrder[y] ? x : y);
+  const changed = now.size !== held.size || [...now].some(b => !held.has(b));
+  if (!changed) return;
+  if ([...now].some(b => !held.has(b))) navigator.vibrate?.(10);
+  held = now;
+  for (const el of buttons) el.classList.toggle("on", held.has(el.dataset.b));
+  send();
+}
+for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"])
+  document.addEventListener(type, onTouch, { passive: false });
+// iOS Safari ignores user-scalable=no, so block its zoom gestures directly.
+for (const type of ["contextmenu", "dblclick", "gesturestart"])
+  document.addEventListener(type, ev => ev.preventDefault(), { passive: false });
+
+// Keep the screen on, and don't leave buttons held when the page is backgrounded.
+const wake = () => navigator.wakeLock?.request("screen").catch(() => {});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { held = new Set(); send(); } else wake();
+});
+wake();
+
+setInterval(() => { send(); draw(); }, 1000);
+connect();
+</script>
+</body>
+</html>
