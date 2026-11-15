@@ -25,6 +25,8 @@ Keep the game window focused, or it ignores the input.
 
 `./bridge.py --check` runs a self-test that creates a virtual controller.
 
+`./bridge.py --lan` skips the relay and cloudflared: the bridge serves the page and the WebSocket itself on port 8765, so phones must be on the same network as the PC (and the firewall must allow that port).
+
 ## Notes
 
 - Each run makes a new random room, so old links stop working. Anyone with the link can join as a player, but phones can only press controller buttons.

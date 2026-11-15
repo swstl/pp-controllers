@@ -48,6 +48,7 @@ const newId = () => [...crypto.getRandomValues(new Uint8Array(8))].map(x => x.to
 let id;
 try { id = localStorage.getItem("pad-id") || newId(); localStorage.setItem("pad-id", id); } catch { id = newId(); }
 
+const decoder = new TextDecoder();
 let ws, held = new Set(), player = 0, lastAck = 0;
 const send = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ id, b: [...held] })); };
 
@@ -60,12 +61,15 @@ function draw() {
 
 function connect() {
   if (!room) return draw();
-  ws = new WebSocket("wss://broadcast.dogfetus.no/?app_id=" + encodeURIComponent(room));
+  // Served over plain http means --lan: the bridge itself is the WebSocket server.
+  const server = location.protocol === "http:" ? "ws://" + location.host : "wss://broadcast.dogfetus.no";
+  ws = new WebSocket(server + "/?app_id=" + encodeURIComponent(room));
+  ws.binaryType = "arraybuffer"; // The relay forwards text frames as binary.
   ws.onopen = () => { send(); draw(); };
   ws.onclose = () => { draw(); setTimeout(connect, 300); };
-  ws.onmessage = async ev => {
-    // The relay forwards text frames as binary.
-    const text = typeof ev.data === "string" ? ev.data : await ev.data.text();
+  ws.onmessage = ev => {
+    const text = typeof ev.data === "string" ? ev.data : decoder.decode(ev.data);
+    if (!text.includes('"to"')) return; // Other phones' presses come through the room too; skip them cheaply.
     try {
       const msg = JSON.parse(text);
       if (msg.to === id && Number.isInteger(msg.n)) { player = msg.n; lastAck = Date.now(); draw(); }
@@ -131,10 +135,11 @@ function onTouch(ev) {
     if (now.has(x) && now.has(y)) now.delete(pressOrder[x] < pressOrder[y] ? x : y);
   const changed = now.size !== held.size || [...now].some(b => !held.has(b));
   if (!changed) return;
-  if ([...now].some(b => !held.has(b))) navigator.vibrate?.(10);
+  const pressed = [...now].some(b => !held.has(b));
   held = now;
+  send(); // Before any feedback work, so nothing sits in front of the network.
+  if (pressed) navigator.vibrate?.(10);
   for (const el of buttons) el.classList.toggle("on", held.has(el.dataset.b));
-  send();
 }
 for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"])
   document.addEventListener(type, onTouch, { passive: false });

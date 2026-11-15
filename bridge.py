@@ -8,18 +8,23 @@ import asyncio
 import json
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from evdev import AbsInfo, UInput, ecodes as e
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 RELAY = "wss://broadcast.dogfetus.no/?app_id="
 PAGE = (Path(__file__).parent / "pad.html").read_bytes()
+LAN_PORT = 8765
 MAX_PLAYERS = 8
 RELEASE_AFTER = 3  # seconds without a heartbeat before a phone's buttons are released
 MIN_HOLD = 0.034  # seconds each input state stays visible: 2 frames at 60 fps, raise if the game still misses taps
@@ -27,6 +32,14 @@ STICK = 32767
 BUTTONS = {"a": e.BTN_SOUTH, "b": e.BTN_EAST, "x": e.BTN_X, "start": e.BTN_START}
 AXES = {"left": (e.ABS_X, -STICK), "right": (e.ABS_X, STICK), "up": (e.ABS_Y, -STICK), "down": (e.ABS_Y, STICK)}
 ID = re.compile(r"[0-9a-f]{8,32}")
+
+
+def controls(held):
+    """Held names -> {(event type, code): value}, one entry per physical control."""
+    out = {(e.EV_KEY, code): int(name in held) for name, code in BUTTONS.items()}
+    out[e.EV_ABS, e.ABS_X] = STICK * (("right" in held) - ("left" in held))
+    out[e.EV_ABS, e.ABS_Y] = STICK * (("down" in held) - ("up" in held))
+    return out
 
 
 def parse(raw):
@@ -61,7 +74,8 @@ class Pad:
             name=f"Microsoft X-Box 360 pad {n}", vendor=0x045e, product=0x028e, version=0x110, bustype=e.BUS_USB,
         )
         self.n = n
-        self.held = set()
+        self.state = controls(set())
+        self.changed = dict.fromkeys(self.state, 0.0)  # when each control last changed
         self.seen = time.monotonic()
         self.acked = 0.0
         self.queued = set()
@@ -78,19 +92,22 @@ class Pad:
 
     async def pump(self):
         while True:
-            self.set(await self.queue.get())
-            await asyncio.sleep(MIN_HOLD)
+            held = await self.queue.get()
+            # Only a control that changed less than MIN_HOLD ago has to wait; everything else goes out at once.
+            want = controls(held)
+            due = max((self.changed[k] for k in want if want[k] != self.state[k]), default=0) + MIN_HOLD
+            if (wait := due - time.monotonic()) > 0:
+                await asyncio.sleep(wait)
+            self.set(held)
 
     def set(self, held):
-        if held == self.held:
-            return
-        for name, code in BUTTONS.items():
-            if (name in held) != (name in self.held):
-                self.ui.write(e.EV_KEY, code, name in held)
-        for code, neg, pos in ((e.ABS_X, "left", "right"), (e.ABS_Y, "up", "down")):
-            self.ui.write(e.EV_ABS, code, STICK * ((pos in held) - (neg in held)))
+        now = time.monotonic()
+        for key, value in controls(held).items():
+            if value != self.state[key]:
+                self.ui.write(*key, value)
+                self.state[key] = value
+                self.changed[key] = now
         self.ui.syn()
-        self.held = held
 
 
 class Page(BaseHTTPRequestHandler):
@@ -141,31 +158,78 @@ async def release_stale(pads):
                 pad.push(set())
 
 
+def handle(pads, raw):
+    """Apply one phone message; return the player-number ack to send back, if one is due."""
+    parsed = parse(raw)
+    if not parsed:
+        return None
+    phone, held = parsed
+    pad = pads.get(phone)
+    if not pad:
+        if len(pads) >= MAX_PLAYERS:
+            return None
+        pad = pads[phone] = Pad(len(pads) + 1)
+        pad.task = asyncio.create_task(pad.pump())
+        print(f"Player {pad.n} joined.", flush=True)
+    pad.seen = time.monotonic()
+    pad.push(held)
+    if pad.seen - pad.acked > 5:
+        pad.acked = pad.seen
+        return json.dumps({"to": phone, "n": pad.n})
+
+
 async def run(room):
     pads = {}
     asyncio.create_task(release_stale(pads))
-    async for ws in connect(RELAY + room, max_size=4096):
+    async for ws in connect(RELAY + room, max_size=4096, compression=None):
         print("Relay connected.", flush=True)
         try:
             async for raw in ws:
-                parsed = parse(raw)
-                if not parsed:
-                    continue
-                phone, held = parsed
-                pad = pads.get(phone)
-                if not pad:
-                    if len(pads) >= MAX_PLAYERS:
-                        continue
-                    pad = pads[phone] = Pad(len(pads) + 1)
-                    pad.task = asyncio.create_task(pad.pump())
-                    print(f"Player {pad.n} joined.", flush=True)
-                pad.seen = time.monotonic()
-                pad.push(held)
-                if pad.seen - pad.acked > 5:
-                    pad.acked = pad.seen
-                    await ws.send(json.dumps({"to": phone, "n": pad.n}))
+                if reply := handle(pads, raw):
+                    await ws.send(reply)
         except Exception as err:
             print(f"Relay lost ({err}), reconnecting.", flush=True)
+
+
+def lan_ip():
+    """The address other devices on the LAN reach this PC at (no packet is actually sent).
+    Routes toward the default gateway, so a VPN grabbing 0.0.0.0/1 doesn't hijack the answer."""
+    gw = "10.255.255.255"
+    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+        f = line.split()
+        if f[1] == f[7] == "00000000" and f[2] != "00000000":
+            gw = socket.inet_ntoa(int(f[2], 16).to_bytes(4, "little"))
+            break
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((gw, 1))
+        return s.getsockname()[0]
+
+
+async def run_lan(room):
+    """Serve the page and the WebSocket on one LAN port, no relay or tunnel."""
+    pads = {}
+    asyncio.create_task(release_stale(pads))
+
+    def page_or_upgrade(conn, req):
+        if req.headers.get("Upgrade", "").lower() != "websocket":
+            resp = conn.respond(200, PAGE.decode())
+            resp.headers["Content-Type"] = "text/html; charset=utf-8"
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        if parse_qs(urlsplit(req.path).query).get("app_id") != [room]:
+            return conn.respond(403, "Wrong room\n")
+
+    async def phone(ws):
+        try:
+            async for raw in ws:
+                if reply := handle(pads, raw):
+                    await ws.send(reply)
+        except ConnectionClosed:
+            pass  # phone locked or lost Wi-Fi; the page reconnects and release_stale lets go of its buttons
+
+    async with serve(phone, "0.0.0.0", LAN_PORT, process_request=page_or_upgrade, max_size=4096,
+                     compression=None) as server:
+        await server.serve_forever()
 
 
 def check():
@@ -185,6 +249,21 @@ def check():
     assert dev.absinfo(e.ABS_X).value == -STICK
     pad.set(set())
     assert dev.absinfo(e.ABS_X).value == 0
+
+    async def timing():
+        a = e.EV_KEY, e.BTN_SOUTH
+        await asyncio.sleep(MIN_HOLD)
+        task = asyncio.create_task(pad.pump())
+        start = time.monotonic()
+        for held in ({"right"}, {"right", "a"}, {"right"}):
+            pad.push(held)
+        await asyncio.sleep(MIN_HOLD / 2)
+        assert pad.state[a] == 1, "a press on another control must not wait"
+        await asyncio.sleep(MIN_HOLD)
+        assert pad.state[a] == 0 and pad.changed[a] - start >= MIN_HOLD, "a quick tap must stay held for MIN_HOLD"
+        task.cancel()
+
+    asyncio.run(timing())
     print("check ok")
 
 
@@ -192,12 +271,13 @@ def main():
     if "--check" in sys.argv:
         return check()
     room = sys.argv[sys.argv.index("--room") + 1] if "--room" in sys.argv else secrets.token_urlsafe(16)
-    url = f"{serve_page()}/#{room}"
+    lan = "--lan" in sys.argv
+    url = f"http://{lan_ip()}:{LAN_PORT}/#{room}" if lan else f"{serve_page()}/#{room}"
     print("\nScan or open on each phone:\n")
     subprocess.run(["qrencode", "-t", "ANSIUTF8", url])
     print(f"\n{url}\n", flush=True)
     try:
-        asyncio.run(run(room))
+        asyncio.run(run_lan(room) if lan else run(room))
     except KeyboardInterrupt:
         pass
 
