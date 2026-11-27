@@ -25,8 +25,12 @@ from websockets.exceptions import ConnectionClosed
 RELAY = "wss://broadcast.dogfetus.no/?app_id="
 PAGE = (Path(__file__).parent / "pad.html").read_bytes()
 LAN_PORT = 8765
+HOTSPOT_SSID = "picopad"
 MAX_PLAYERS = 8
-RELEASE_AFTER = 3  # seconds without a heartbeat before a phone's buttons are released
+# Phones repeat their state every 30 ms while a button is held; this long without one and the buttons let go,
+# so a release stuck in a Wi-Fi stall can't leave the player running. Raise it if walking stutters on bad Wi-Fi.
+HOLD_TIMEOUT = 0.1
+LATE = 0.05  # log inputs that arrive this much slower than the phone's fastest delivery
 MIN_HOLD = 0.034  # seconds each input state stays visible: 2 frames at 60 fps, raise if the game still misses taps
 STICK = 32767
 BUTTONS = {"a": e.BTN_SOUTH, "b": e.BTN_EAST, "x": e.BTN_X, "start": e.BTN_START}
@@ -43,7 +47,7 @@ def controls(held):
 
 
 def parse(raw):
-    """Untrusted relay message -> (id, held) or None."""
+    """Untrusted relay message -> (id, held, phone send time in ms) or None."""
     if len(raw) > 256:
         return None
     try:
@@ -55,7 +59,10 @@ def parse(raw):
     held = msg.get("b")
     if not isinstance(held, list) or not all(isinstance(x, str) and (x in BUTTONS or x in AXES) for x in held):
         return None
-    return msg["id"], set(held)
+    t = msg.get("t")
+    if not isinstance(t, (int, float)) or isinstance(t, bool) or not 0 <= t < 1e12:
+        return None
+    return msg["id"], set(held), t
 
 
 class Pad:
@@ -78,6 +85,10 @@ class Pad:
         self.changed = dict.fromkeys(self.state, 0.0)  # when each control last changed
         self.seen = time.monotonic()
         self.acked = 0.0
+        self.got = None  # last state the phone sent
+        self.sent = 0.0  # phone clock of its last message, seconds
+        self.base = float("inf")  # PC clock minus phone clock for the fastest delivery
+        self.cut = 0.0  # when HOLD_TIMEOUT last let go of this phone's buttons
         self.queued = set()
         self.queue = asyncio.Queue(maxsize=32)
 
@@ -152,9 +163,12 @@ def serve_page():
 
 async def release_stale(pads):
     while True:
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
         for pad in pads.values():
-            if time.monotonic() - pad.seen > RELEASE_AFTER:
+            if pad.queued and now - pad.seen > HOLD_TIMEOUT:
+                print(f"Player {pad.n}: nothing for {(now - pad.seen) * 1000:.0f} ms, released.", flush=True)
+                pad.cut = now
                 pad.push(set())
 
 
@@ -163,7 +177,7 @@ def handle(pads, raw):
     parsed = parse(raw)
     if not parsed:
         return None
-    phone, held = parsed
+    phone, held, t = parsed
     pad = pads.get(phone)
     if not pad:
         if len(pads) >= MAX_PLAYERS:
@@ -171,11 +185,20 @@ def handle(pads, raw):
         pad = pads[phone] = Pad(len(pads) + 1)
         pad.task = asyncio.create_task(pad.pump())
         print(f"Player {pad.n} joined.", flush=True)
-    pad.seen = time.monotonic()
-    pad.push(held)
-    if pad.seen - pad.acked > 5:
-        pad.acked = pad.seen
-        return json.dumps({"to": phone, "n": pad.n})
+    now, sent = time.monotonic(), t / 1000
+    offset = now - sent
+    # The clock offset creeps up 1 ms/s so drift between the clocks can't build up; a reloaded page restarts its clock.
+    pad.base = offset if sent < pad.sent else min(offset, pad.base + (now - pad.seen) * 0.001)
+    pad.sent, pad.seen = sent, now
+    if (late := offset - pad.base) > LATE:
+        print(f"Player {pad.n}: input {late * 1000:.0f} ms late (network).", flush=True)
+    # A repeat sent before HOLD_TIMEOUT let go is stalled backlog: replaying it would press the button a second time.
+    if not (held == pad.got and sent + pad.base < pad.cut):
+        pad.push(held)
+    pad.got = held
+    if now - pad.acked > 1:
+        pad.acked = now
+        return json.dumps({"to": phone, "n": pad.n, "t": t})  # t lets the phone show its round trip
 
 
 async def run(room):
@@ -193,7 +216,14 @@ async def run(room):
 
 def lan_ip():
     """The address other devices on the LAN reach this PC at (no packet is actually sent).
-    Routes toward the default gateway, so a VPN grabbing 0.0.0.0/1 doesn't hijack the answer."""
+    Routes toward the default gateway, so a VPN grabbing 0.0.0.0/1 doesn't hijack the answer.
+    A NetworkManager hotspot (always 10.42.0.1) wins: phones on it can't reach any other address."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("10.42.0.1", 0))
+            return "10.42.0.1"
+        except OSError:
+            pass
     gw = "10.255.255.255"
     for line in Path("/proc/net/route").read_text().splitlines()[1:]:
         f = line.split()
@@ -233,10 +263,11 @@ async def run_lan(room):
 
 
 def check():
-    assert parse('{"id":"abcd1234","b":["left","a"]}') == ("abcd1234", {"left", "a"})
-    assert parse('{"id":"abcd1234","b":["x"]}') == ("abcd1234", {"x"})
-    for bad in ('nope', '[]', '{"id":"abcd1234"}', '{"id":"x","b":[]}', '{"id":"abcd1234","b":["KEY_ENTER"]}',
-                '{"id":"abcd1234","b":[1]}', '{"id":"abcd1234","b":[]' + " " * 300 + "}"):
+    assert parse('{"id":"abcd1234","b":["left","a"],"t":5}') == ("abcd1234", {"left", "a"}, 5)
+    assert parse('{"id":"abcd1234","b":["x"],"t":1.5}') == ("abcd1234", {"x"}, 1.5)
+    for bad in ('nope', '[]', '{"id":"abcd1234"}', '{"id":"x","b":[],"t":1}', '{"id":"abcd1234","b":["KEY_ENTER"],"t":1}',
+                '{"id":"abcd1234","b":[1],"t":1}', '{"id":"abcd1234","b":[]}', '{"id":"abcd1234","b":[],"t":true}',
+                '{"id":"abcd1234","b":[],"t":NaN}', '{"id":"abcd1234","b":[],"t":1}' + " " * 300):
         assert parse(bad) is None, bad
     pad = Pad(1)
     time.sleep(0.2)
@@ -264,7 +295,63 @@ def check():
         task.cancel()
 
     asyncio.run(timing())
+
+    async def stall():
+        pads = {}
+        msg = lambda b, at: json.dumps({"id": "abcd1234", "b": b, "t": at * 1000})
+        pressed = time.monotonic()
+        handle(pads, msg(["a"], pressed))
+        stale = pads["abcd1234"]
+        await asyncio.sleep(0.05)
+        stale.cut = time.monotonic()  # HOLD_TIMEOUT let go mid-hold
+        stale.push(set())
+        handle(pads, msg(["a"], pressed + 0.03))  # backlog sent before the cut arrives late
+        assert stale.queued == set(), "a stalled repeat must not press again"
+        handle(pads, msg(["a"], time.monotonic()))
+        assert stale.queued == {"a"}, "a fresh repeat means the button is still held"
+        stale.task.cancel()
+
+    asyncio.run(stall())
     print("check ok")
+
+
+def nmcli(*args):
+    run = subprocess.run(["nmcli", *args], capture_output=True, text=True)
+    if run.returncode:
+        raise RuntimeError(f"nmcli {' '.join(args)}: {run.stderr.strip()}")
+    return run.stdout
+
+
+def wifi_device():
+    return next((line.split(":")[0] for line in nmcli("-t", "-f", "DEVICE,TYPE", "dev").splitlines()
+                 if line.endswith(":wifi")), None)
+
+
+def fast_wifi():
+    """Wi-Fi power saving lets the router park packets for the PC for up to ~0.5 s. NetworkManager can't switch
+    it off on a live connection, so set it on the saved profile once and reconnect."""
+    try:
+        dev = wifi_device()
+        con = dev and nmcli("-g", "GENERAL.CONNECTION", "dev", "show", dev).strip()
+        if con and nmcli("-g", "802-11-wireless.powersave", "con", "show", con).strip() != "disable":
+            print(f"Turning off Wi-Fi power saving for {con} (reconnects once)...", flush=True)
+            nmcli("con", "modify", con, "802-11-wireless.powersave", "2")
+            nmcli("con", "up", con)
+    except (OSError, RuntimeError) as err:
+        print(f"Couldn't turn off Wi-Fi power saving, expect lag spikes: {err}", flush=True)
+
+
+def start_hotspot():
+    """Make the PC's Wi-Fi an access point the phones join (it leaves its current network); return
+    (password, connection uuid). Networks like eduroam block phone-to-PC traffic, so --lan needs its own."""
+    password = secrets.token_hex(5)
+    out = nmcli("dev", "wifi", "hotspot", "ifname", wifi_device(), "ssid", HOTSPOT_SSID, "password", password)
+    return password, re.search(r"with '([0-9a-f-]+)'", out)[1]
+
+
+def qr(title, text):
+    print(f"\n{title}\n", flush=True)
+    subprocess.run(["qrencode", "-t", "ANSIUTF8", text])
 
 
 def main():
@@ -272,14 +359,28 @@ def main():
         return check()
     room = sys.argv[sys.argv.index("--room") + 1] if "--room" in sys.argv else secrets.token_urlsafe(16)
     lan = "--lan" in sys.argv
-    url = f"http://{lan_ip()}:{LAN_PORT}/#{room}" if lan else f"{serve_page()}/#{room}"
-    print("\nScan or open on each phone:\n")
-    subprocess.run(["qrencode", "-t", "ANSIUTF8", url])
-    print(f"\n{url}\n", flush=True)
+    hotspot = None
     try:
+        if lan:
+            try:
+                password, hotspot = start_hotspot()
+            except (OSError, RuntimeError, TypeError) as err:
+                sys.exit(f"Couldn't start the hotspot: {err}")
+            qr("1. Join the PC's Wi-Fi:", f"WIFI:T:WPA;S:{HOTSPOT_SSID};P:{password};;")
+            print(f"\n{HOTSPOT_SSID} / {password}")
+            url = f"http://{lan_ip()}:{LAN_PORT}/#{room}"
+            qr("2. Then open the controller:", url)
+        else:
+            fast_wifi()  # an access point doesn't power-save, so only the relay path needs this
+            url = f"{serve_page()}/#{room}"
+            qr("Scan or open on each phone:", url)
+        print(f"\n{url}\n", flush=True)
         asyncio.run(run_lan(room) if lan else run(room))
     except KeyboardInterrupt:
         pass
+    finally:
+        if hotspot:
+            nmcli("con", "down", hotspot)  # NetworkManager then rejoins the usual Wi-Fi by itself
 
 
 if __name__ == "__main__":

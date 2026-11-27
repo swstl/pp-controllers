@@ -14,7 +14,7 @@
   button.on { background: #f2a33a; color: #15171c; }
   #a { background: #3f7df0; font-size: 44px; } #a.on { background: #f2a33a; }
   #start { font-size: 16px; }
-  #status { grid-area: status; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 15px; }
+  #status { grid-area: status; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 15px; white-space: pre-line; }
   #rotate { display: none; }
   #go { position: fixed; inset: 0; z-index: 1; width: 100%; height: 100%; border-radius: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 16px; background: #15171c; font-size: 32px; }
   #go[hidden] { display: none; }
@@ -49,14 +49,14 @@ let id;
 try { id = localStorage.getItem("pad-id") || newId(); localStorage.setItem("pad-id", id); } catch { id = newId(); }
 
 const decoder = new TextDecoder();
-let ws, held = new Set(), player = 0, lastAck = 0;
-const send = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ id, b: [...held] })); };
+let ws, held = new Set(), player = 0, lastAck = 0, rtt = null;
+const send = () => { if (ws?.readyState === 1) ws.send(JSON.stringify({ id, b: [...held], t: Math.round(performance.now()) })); };
 
 function draw() {
   if (!room) status.textContent = "Bad link: scan the QR code again";
   else if (ws?.readyState !== 1) status.textContent = "Reconnecting…";
   else if (!player || Date.now() - lastAck > 12000) status.textContent = "Waiting for PC…";
-  else status.textContent = "Player " + player;
+  else status.textContent = rtt === null ? "" : rtt + " ms";
 }
 
 function connect() {
@@ -72,7 +72,11 @@ function connect() {
     if (!text.includes('"to"')) return; // Other phones' presses come through the room too; skip them cheaply.
     try {
       const msg = JSON.parse(text);
-      if (msg.to === id && Number.isInteger(msg.n)) { player = msg.n; lastAck = Date.now(); draw(); }
+      if (msg.to === id && Number.isInteger(msg.n)) {
+        player = msg.n; lastAck = Date.now();
+        if (Number.isFinite(msg.t)) rtt = Math.round(performance.now() - msg.t);
+        draw();
+      }
     } catch {}
   };
 }
@@ -155,6 +159,8 @@ document.addEventListener("visibilitychange", () => {
 wake();
 
 setInterval(() => { send(); draw(); }, 1000);
+// While anything is held, keep saying so: the bridge lets go when these stop (HOLD_TIMEOUT in bridge.py).
+setInterval(() => { if (held.size) send(); }, 30);
 connect();
 </script>
 </body>

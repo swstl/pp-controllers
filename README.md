@@ -25,7 +25,9 @@ Keep the game window focused, or it ignores the input.
 
 `./bridge.py --check` runs a self-test that creates a virtual controller.
 
-`./bridge.py --lan` skips the relay and cloudflared: the bridge serves the page and the WebSocket itself on port 8765, so phones must be on the same network as the PC (and the firewall must allow that port).
+`./bridge.py --lan` skips the relay and cloudflared. It turns the PC's Wi-Fi into a hotspot (`picopad`, new password each run), which drops its current network until the bridge stops. The bridge serves the page and the WebSocket itself on port 8765. Phones scan the first QR code to join the hotspot, then the second to open the controller. The firewall must allow port 8765.
+
+Without `--lan`, the bridge turns off Wi-Fi power saving on the PC's current Wi-Fi connection (once, saved in NetworkManager), because it can delay incoming packets by up to half a second.
 
 ## Notes
 
@@ -33,3 +35,5 @@ Keep the game window focused, or it ignores the input.
 - Up to 8 players. A slot stays taken until the bridge restarts.
 - iPhones can't hide the Safari address bar from a web page. Use aA, then Hide Toolbar.
 - `MIN_HOLD` in `bridge.py` sets how long each input is held so the game doesn't miss quick taps. Raise it if taps still get lost.
+- While a button is held, the phone repeats its state every 30 ms. If the bridge hears nothing for `HOLD_TIMEOUT` (100 ms), it lets go, so a release stuck in a Wi-Fi stall can't leave a player running. Raise it if walking stutters.
+- Each phone shows its round trip to the PC in milliseconds. The bridge prints inputs that arrived late, so you can tell network stalls from game lag.
